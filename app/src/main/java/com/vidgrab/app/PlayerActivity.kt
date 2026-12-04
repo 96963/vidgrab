@@ -3,17 +3,25 @@ package com.vidgrab.app
 import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.net.Uri
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.util.Rational
 import android.view.GestureDetector
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
@@ -21,14 +29,17 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
@@ -49,23 +60,69 @@ import kotlin.math.roundToInt
 /**
  * 边缓冲边播放：直接把检测到的 m3u8 / mpd / mp4 交给 ExoPlayer，
  * 并带上浏览器里的 Cookie / Referer / User-Agent。
- * 支持倍速、字幕轨、亮度/音量手势、画中画与断点续播。
+ * 支持倍速（长按画面 0.5x~5x 调节）、横竖屏切换、字幕轨、亮度/音量手势、
+ * 画中画与断点续播。
  */
 @UnstableApi
 class PlayerActivity : ComponentActivity() {
+
+    /** 屏幕方向策略：自动按视频比例、强制横屏、强制竖屏 */
+    private enum class OrientationMode(val label: String) {
+        AUTO("⟳ 自动"),
+        LANDSCAPE("⟳ 横屏"),
+        PORTRAIT("⟳ 竖屏")
+    }
 
     private var player: ExoPlayer? = null
     private var playerView: PlayerView? = null
     private var overlay: LinearLayout? = null
     private var speedButton: TextView? = null
+    private var rotationButton: TextView? = null
     private var subtitleButton: TextView? = null
     private var subtitleIndex = 0
     private var currentUrl: String = ""
-    private val speeds = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
-    private var speedIndex = 2
+
+    // 倍速：长按画面上下滑临时调速、松手恢复基准；面板可选「自动」或手动档
+    private val manualSpeeds =
+        listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f, 2.5f, 3.0f, 4.0f)
+    private var speed = 1.0f              // 当前生效倍速
+    private var manualSpeed = 1.0f        // 手动档基准
+    private var autoSpeedEnabled = false  // 是否使用「自动」档
+    private val speedChips = LinkedHashMap<Float, TextView>()
+    private var autoSpeedChip: TextView? = null
+    private var speedPanel: LinearLayout? = null
+    private var panelScrim: View? = null
+    private var centerHint: TextView? = null
+
+    // 长按临时调速状态
+    private var tempSpeedActive = false
+    private var tempSpeedBase = 1.0f
+    private var tempDownY = 0f
+    private var tempDownX = 0f
+    private var tempDownTime = 0L
+    private var longPressTimeout = 500L
+    private var touchSlop = 8f
+    private val speedHintHandler = Handler(Looper.getMainLooper())
+    private val hideSpeedHintRunnable = Runnable {
+        centerHint?.animate()?.alpha(0f)?.setDuration(180)
+            ?.withEndAction {
+                centerHint?.visibility = View.GONE
+                centerHint?.alpha = 1f
+            }?.start()
+    }
+
+    // 横竖屏：视频原始比例决定「自动」模式下是否横放
+    private var orientationMode = OrientationMode.AUTO
+    private var videoSizeKnown = false
+    private var videoIsLandscape = false
+    private var videoWidth = 0
+    private var videoHeight = 0
+    private lateinit var gestureDetector: GestureDetector
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        longPressTimeout = ViewConfiguration.getLongPressTimeout().toLong()
+        touchSlop = ViewConfiguration.get(this).scaledTouchSlop.toFloat()
         val url = intent.getStringExtra(EXTRA_URL)
         if (url.isNullOrBlank()) {
             finish()
@@ -148,6 +205,25 @@ class PlayerActivity : ComponentActivity() {
             override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
                 updateSubtitleLabel()
             }
+
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                // Media3 1.6 起旋转由渲染器统一应用，这里拿到的宽高即可判断横竖
+                val w = videoSize.width
+                val h = videoSize.height
+                if (w <= 0 || h <= 0) return
+                videoWidth = w
+                videoHeight = h
+                videoIsLandscape = w > h
+                videoSizeKnown = true
+                applyOrientation()
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                // 播放就绪后同步一次按钮文案
+                if (playbackState == Player.STATE_READY) {
+                    speedButton?.text = speedButtonLabel()
+                }
+            }
         })
         exoPlayer.prepare()
 
@@ -157,7 +233,7 @@ class PlayerActivity : ComponentActivity() {
             Toast.makeText(this, "已从上次位置继续", Toast.LENGTH_SHORT).show()
         }
 
-        val view = PlayerView(this).apply {
+        val view = GesturePlayerView(this@PlayerActivity).apply {
             player = exoPlayer
             useController = true
             setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
@@ -165,6 +241,8 @@ class PlayerActivity : ComponentActivity() {
             keepScreenOn = true
         }
         playerView = view
+        // 手势监听在视图上屏前装好，避免首帧触摸时 lateinit 未初始化
+        installGestures(view)
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
             addView(
@@ -186,9 +264,56 @@ class PlayerActivity : ComponentActivity() {
                 Gravity.TOP or Gravity.END
             ).apply { setMargins(dp(12), dp(28), dp(12), 0) }
         )
+        // 倍速面板：半透明遮罩 + 底部面板，点遮罩或按返回键关闭
+        val scrim = View(this).apply {
+            setBackgroundColor(0x66000000)
+            isClickable = true
+            setOnClickListener { hideSpeedPanel() }
+            visibility = View.GONE
+        }
+        panelScrim = scrim
+        root.addView(
+            scrim,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+        val panel = buildSpeedPanel()
+        speedPanel = panel
+        root.addView(
+            panel,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            ).apply { setMargins(dp(16), 0, dp(16), dp(96)) }
+        )
+        // 长按临时调速时画面中央显示当前倍速
+        val hint = TextView(this).apply {
+            text = "1.0x"
+            setTextColor(Color.WHITE)
+            textSize = 20f
+            setPadding(dp(18), dp(10), dp(18), dp(10))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(0xCC000000.toInt())
+            }
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+        }
+        centerHint = hint
+        root.addView(
+            hint,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+        )
         setContentView(root)
 
-        installGestures(view)
+        registerBackHandling()
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
         WindowInsetsControllerCompat(window, root).apply {
@@ -204,15 +329,14 @@ class PlayerActivity : ComponentActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val speed = overlayButton("1.0x").also { b ->
-            b.setOnClickListener {
-                speedIndex = (speedIndex + 1) % speeds.size
-                val value = speeds[speedIndex]
-                player?.playbackParameters = androidx.media3.common.PlaybackParameters(value)
-                b.text = formatSpeed(value)
-            }
+        val rotate = overlayButton(orientationMode.label).also { b ->
+            b.setOnClickListener { cycleOrientation() }
         }
-        speedButton = speed
+        rotationButton = rotate
+        val speedBtn = overlayButton(speedButtonLabel()).also { b ->
+            b.setOnClickListener { showSpeedPanel() }
+        }
+        speedButton = speedBtn
         val subtitle = overlayButton("字幕").also { b ->
             b.setOnClickListener { cycleSubtitle() }
         }
@@ -220,7 +344,8 @@ class PlayerActivity : ComponentActivity() {
         val pip = overlayButton("画中画").also { b ->
             b.setOnClickListener { enterPip() }
         }
-        bar.addView(speed)
+        bar.addView(rotate)
+        bar.addView(speedBtn)
         bar.addView(subtitle)
         bar.addView(pip)
         return bar
@@ -236,9 +361,58 @@ class PlayerActivity : ComponentActivity() {
         isFocusable = true
     }
 
+    /**
+     * 视频区（非底部进度条）接管手势：
+     * - 直接滑动 → 亮度 / 音量（交给 GestureDetector）
+     * - 按住不动 → 进入临时倍速，上下滑实时调倍速，松手恢复基准倍速
+     */
+    private inner class GesturePlayerView(context: Context) : PlayerView(context) {
+        override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+            val inVideoArea = ev.y < height * 0.78f
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    if (inVideoArea) {
+                        tempDownY = ev.y
+                        tempDownX = ev.x
+                        tempDownTime = SystemClock.uptimeMillis()
+                        tempSpeedActive = false
+                    }
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (inVideoArea && tempDownTime > 0) {
+                        val held = SystemClock.uptimeMillis() - tempDownTime
+                        val moved = abs(ev.y - tempDownY) + abs(ev.x - tempDownX)
+                        if (!tempSpeedActive && held >= longPressTimeout && moved <= touchSlop * 2f) {
+                            tempSpeedActive = true
+                            tempSpeedBase = speed
+                            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                        }
+                        if (tempSpeedActive) {
+                            applyTempSpeedFromDrag(ev.y)
+                            return true
+                        }
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (tempSpeedActive) {
+                        restoreBaseSpeed()
+                        tempSpeedActive = false
+                        tempDownTime = 0
+                        return true
+                    }
+                    tempDownTime = 0
+                }
+            }
+            if (!tempSpeedActive && inVideoArea) {
+                gestureDetector.onTouchEvent(ev)
+            }
+            return super.dispatchTouchEvent(ev)
+        }
+    }
+
     private fun installGestures(view: PlayerView) {
         val manager = getSystemService(AudioManager::class.java)
-        val detector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+        gestureDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onScroll(
                 e1: MotionEvent?,
                 e2: MotionEvent,
@@ -256,10 +430,232 @@ class PlayerActivity : ComponentActivity() {
                 return true
             }
         })
-        view.setOnTouchListener { v, event ->
-            detector.onTouchEvent(event)
-            false
+    }
+
+    // ---------------- 长按临时调速 ----------------
+
+    private fun applyTempSpeedFromDrag(currentY: Float) {
+        val view = playerView ?: return
+        if (view.height <= 0) return
+        // 上滑为正：从基准倍速出发，整屏高度约覆盖 3.5x 的跨度
+        val delta = (tempDownY - currentY) / view.height
+        val target = (tempSpeedBase + delta * 3.5f).coerceIn(0.5f, 4.0f)
+        player?.playbackParameters = PlaybackParameters(target, 1f)
+        centerHint?.text = formatSpeed(target)
+        centerHint?.alpha = 1f
+        centerHint?.visibility = View.VISIBLE
+        // 显示一小会后自动淡出，不长时间遮挡画面
+        speedHintHandler.removeCallbacks(hideSpeedHintRunnable)
+        speedHintHandler.postDelayed(hideSpeedHintRunnable, 800)
+    }
+
+    private fun restoreBaseSpeed() {
+        centerHint?.visibility = View.GONE
+        speedHintHandler.removeCallbacks(hideSpeedHintRunnable)
+        applySpeedToPlayerAndUI()
+    }
+
+    // ---------------- 倍速面板 ----------------
+
+    private fun buildSpeedPanel(): LinearLayout {
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(14), dp(12), dp(14), dp(10))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(16).toFloat()
+                setColor(0xF2171C22.toInt())
+            }
+            visibility = View.GONE
         }
+        panel.addView(TextView(this).apply {
+            text = "播放倍速"
+            setTextColor(0xFFAEBDC9.toInt())
+            textSize = 12f
+            setPadding(0, 0, 0, dp(8))
+        })
+        // 第一行：「自动」占一整行，按视频时长自动选倍速
+        val autoChip = TextView(this).apply {
+            text = "自动（1.0x）"
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setPadding(0, dp(10), 0, dp(10))
+            isClickable = true
+            setOnClickListener {
+                enableAutoSpeed()
+                hideSpeedPanel()
+                Toast.makeText(
+                    this@PlayerActivity,
+                    "已回到自动倍速 1.0x",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+        autoSpeedChip = autoChip
+        panel.addView(
+            autoChip,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+        // 手动档分两行：第一行 5 档、第二行 4 档
+        manualSpeeds.chunked(5).forEachIndexed { rowIndex, rowSpeeds ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+            }
+            rowSpeeds.forEach { value ->
+                val chip = TextView(this).apply {
+                    text = formatSpeed(value)
+                    textSize = 13f
+                    gravity = Gravity.CENTER
+                    setPadding(0, dp(8), 0, dp(8))
+                    isClickable = true
+                    setOnClickListener {
+                        applyManualSpeed(value)
+                        hideSpeedPanel()
+                        Toast.makeText(
+                            this@PlayerActivity,
+                            "播放倍速 ${formatSpeed(value)}",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+                speedChips[value] = chip
+                val lp = LinearLayout.LayoutParams(
+                    0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    1f
+                )
+                lp.marginStart = dp(3)
+                lp.marginEnd = dp(3)
+                row.addView(chip, lp)
+            }
+            val rowParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            if (rowIndex > 0) rowParams.topMargin = dp(4)
+            panel.addView(row, rowParams)
+        }
+        panel.addView(TextView(this).apply {
+            text = "长按画面上下滑可临时调倍速，松手恢复"
+            setTextColor(0xFF7C8A96.toInt())
+            textSize = 10f
+            setPadding(0, dp(8), 0, 0)
+        })
+        return panel
+    }
+
+    private fun showSpeedPanel() {
+        val panel = speedPanel ?: return
+        if (panel.visibility == View.VISIBLE) return
+        updateSpeedChipHighlight()
+        panelScrim?.visibility = View.VISIBLE
+        panel.visibility = View.VISIBLE
+        panel.alpha = 0f
+        panel.translationY = dp(20).toFloat()
+        panel.animate().alpha(1f).translationY(0f).setDuration(160).start()
+    }
+
+    private fun hideSpeedPanel() {
+        val panel = speedPanel ?: return
+        if (panel.visibility != View.VISIBLE) return
+        panel.animate().alpha(0f).translationY(dp(16).toFloat()).setDuration(120)
+            .withEndAction {
+                panel.visibility = View.GONE
+                panel.alpha = 1f
+                panel.translationY = 0f
+                panelScrim?.visibility = View.GONE
+            }
+            .start()
+    }
+
+    private fun enableAutoSpeed() {
+        autoSpeedEnabled = true
+        speed = 1.0f
+        applySpeedToPlayerAndUI()
+    }
+
+    private fun applyManualSpeed(value: Float) {
+        autoSpeedEnabled = false
+        manualSpeed = value
+        speed = value
+        applySpeedToPlayerAndUI()
+    }
+
+    private fun applySpeedToPlayerAndUI() {
+        // 第二参为音调：1f 表示变速不变调
+        player?.playbackParameters = PlaybackParameters(speed, 1f)
+        speedButton?.text = speedButtonLabel()
+        updateSpeedChipHighlight()
+    }
+
+    private fun speedButtonLabel(): String =
+        if (autoSpeedEnabled) "自动" else formatSpeed(speed)
+
+    private fun updateSpeedChipHighlight() {
+        autoSpeedChip?.let { styleSpeedChip(it, autoSpeedEnabled) }
+        speedChips.forEach { (value, chip) ->
+            styleSpeedChip(chip, !autoSpeedEnabled && value == manualSpeed)
+        }
+    }
+
+    private fun styleSpeedChip(chip: TextView, selected: Boolean) {
+        chip.background = GradientDrawable().apply {
+            cornerRadius = dp(10).toFloat()
+            setColor(if (selected) 0xFF0B5FFF.toInt() else 0x2EFFFFFF)
+        }
+        chip.setTextColor(if (selected) Color.WHITE else 0xFFD5DEE7.toInt())
+        chip.setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
+    }
+
+    private fun registerBackHandling() {
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (speedPanel?.visibility == View.VISIBLE) {
+                    hideSpeedPanel()
+                } else {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                }
+            }
+        })
+    }
+
+    // ---------------- 横竖屏 ----------------
+
+    private fun cycleOrientation() {
+        orientationMode = when (orientationMode) {
+            OrientationMode.AUTO -> OrientationMode.LANDSCAPE
+            OrientationMode.LANDSCAPE -> OrientationMode.PORTRAIT
+            OrientationMode.PORTRAIT -> OrientationMode.AUTO
+        }
+        rotationButton?.text = orientationMode.label
+        applyOrientation()
+        val msg = when (orientationMode) {
+            OrientationMode.AUTO ->
+                if (!videoSizeKnown) "自动旋转：跟随系统"
+                else if (videoIsLandscape) "自动旋转：横屏视频横放"
+                else "自动旋转：竖屏视频竖放"
+            OrientationMode.LANDSCAPE -> "已锁定横屏"
+            OrientationMode.PORTRAIT -> "已锁定竖屏"
+        }
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun applyOrientation() {
+        val target = when (orientationMode) {
+            OrientationMode.AUTO -> when {
+                !videoSizeKnown -> return
+                videoIsLandscape -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                else -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+            }
+            OrientationMode.LANDSCAPE -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            OrientationMode.PORTRAIT -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        }
+        if (requestedOrientation != target) requestedOrientation = target
     }
 
     private fun adjustBrightness(delta: Float) {
@@ -316,8 +712,20 @@ class PlayerActivity : ComponentActivity() {
             Toast.makeText(this, "系统版本不支持画中画", Toast.LENGTH_SHORT).show()
             return
         }
+        hideSpeedPanel()
+        // 按视频真实比例给小窗，竖屏短剧不再被塞进 16:9 的横条
+        val ratio = if (videoWidth > 0 && videoHeight > 0) {
+            videoWidth.toFloat() / videoHeight.toFloat()
+        } else {
+            0f
+        }
+        val aspect = if (ratio in 0.42f..2.39f) {
+            Rational(videoWidth.coerceAtLeast(1), videoHeight.coerceAtLeast(1))
+        } else {
+            Rational(16, 9)
+        }
         val params = PictureInPictureParams.Builder()
-            .setAspectRatio(Rational(16, 9))
+            .setAspectRatio(aspect)
             .build()
         runCatching { enterPictureInPictureMode(params) }
             .onFailure { Toast.makeText(this, "无法进入画中画", Toast.LENGTH_SHORT).show() }
@@ -335,6 +743,7 @@ class PlayerActivity : ComponentActivity() {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         playerView?.useController = !isInPictureInPictureMode
         overlay?.visibility = if (isInPictureInPictureMode) View.GONE else View.VISIBLE
+        if (isInPictureInPictureMode) hideSpeedPanel()
     }
 
     private fun prefs() = getSharedPreferences("player_positions", MODE_PRIVATE)
@@ -375,6 +784,7 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        speedHintHandler.removeCallbacks(hideSpeedHintRunnable)
         savePosition()
         player?.release()
         player = null
