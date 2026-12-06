@@ -9,7 +9,6 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -60,7 +59,7 @@ import kotlin.math.roundToInt
 /**
  * 边缓冲边播放：直接把检测到的 m3u8 / mpd / mp4 交给 ExoPlayer，
  * 并带上浏览器里的 Cookie / Referer / User-Agent。
- * 支持倍速（长按画面 0.5x~5x 调节）、横竖屏切换、字幕轨、亮度/音量手势、
+ * 支持倍速（右半屏长按 0.5x~4x 调节）、横竖屏切换、字幕轨、亮度手势、
  * 画中画与断点续播。
  */
 @UnstableApi
@@ -84,7 +83,7 @@ class PlayerActivity : ComponentActivity() {
 
     // 倍速：长按画面上下滑临时调速、松手恢复基准；面板可选「自动」或手动档
     private val manualSpeeds =
-        listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f, 2.5f, 3.0f, 4.0f)
+        listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f, 3.0f, 4.0f)
     private var speed = 1.0f              // 当前生效倍速
     private var manualSpeed = 1.0f        // 手动档基准
     private var autoSpeedEnabled = false  // 是否使用「自动」档
@@ -100,6 +99,7 @@ class PlayerActivity : ComponentActivity() {
     private var tempDownY = 0f
     private var tempDownX = 0f
     private var tempDownTime = 0L
+    private var tempIsRightHalf = false
     private var longPressTimeout = 500L
     private var touchSlop = 8f
     private val speedHintHandler = Handler(Looper.getMainLooper())
@@ -363,8 +363,9 @@ class PlayerActivity : ComponentActivity() {
 
     /**
      * 视频区（非底部进度条）接管手势：
-     * - 直接滑动 → 亮度 / 音量（交给 GestureDetector）
-     * - 按住不动 → 进入临时倍速，上下滑实时调倍速，松手恢复基准倍速
+     * - 左半屏上下滑 → 亮度（交给 GestureDetector）
+     * - 右半屏长按后上下滑 → 临时倍速，松手恢复基准倍速
+     * - 双击 → 暂停 / 播放
      */
     private inner class GesturePlayerView(context: Context) : PlayerView(context) {
         override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
@@ -376,13 +377,14 @@ class PlayerActivity : ComponentActivity() {
                         tempDownX = ev.x
                         tempDownTime = SystemClock.uptimeMillis()
                         tempSpeedActive = false
+                        tempIsRightHalf = ev.x >= width / 2f
                     }
                 }
                 MotionEvent.ACTION_MOVE -> {
                     if (inVideoArea && tempDownTime > 0) {
                         val held = SystemClock.uptimeMillis() - tempDownTime
                         val moved = abs(ev.y - tempDownY) + abs(ev.x - tempDownX)
-                        if (!tempSpeedActive && held >= longPressTimeout && moved <= touchSlop * 2f) {
+                        if (!tempSpeedActive && tempIsRightHalf && held >= longPressTimeout && moved <= touchSlop * 2f) {
                             tempSpeedActive = true
                             tempSpeedBase = speed
                             performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
@@ -411,8 +413,9 @@ class PlayerActivity : ComponentActivity() {
     }
 
     private fun installGestures(view: PlayerView) {
-        val manager = getSystemService(AudioManager::class.java)
         gestureDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent): Boolean = true
+
             override fun onScroll(
                 e1: MotionEvent?,
                 e2: MotionEvent,
@@ -422,11 +425,15 @@ class PlayerActivity : ComponentActivity() {
                 if (e1 == null || view.height <= 0) return false
                 val delta = (e1.y - e2.y) / view.height
                 if (abs(delta) < 0.01f) return false
+                // 左半屏调亮度；右半屏普通滑动不动作，倍速只走长按
                 if (e1.x < view.width / 2f) {
                     adjustBrightness(delta)
-                } else {
-                    adjustVolume(manager, delta)
                 }
+                return true
+            }
+
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                togglePlayPause()
                 return true
             }
         })
@@ -540,7 +547,7 @@ class PlayerActivity : ComponentActivity() {
             panel.addView(row, rowParams)
         }
         panel.addView(TextView(this).apply {
-            text = "长按画面上下滑可临时调倍速，松手恢复"
+            text = "右侧长按上下滑调倍速，左侧上下滑调亮度"
             setTextColor(0xFF7C8A96.toInt())
             textSize = 10f
             setPadding(0, dp(8), 0, 0)
@@ -665,15 +672,9 @@ class PlayerActivity : ComponentActivity() {
         window.attributes = attrs
     }
 
-    private fun adjustVolume(manager: AudioManager?, delta: Float) {
-        if (manager == null) return
-        val max = manager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-        val step = (max * abs(delta) * 2f).roundToInt().coerceAtLeast(1)
-        manager.adjustStreamVolume(
-            AudioManager.STREAM_MUSIC,
-            if (delta > 0) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER,
-            0
-        )
+    private fun togglePlayPause() {
+        val p = player ?: return
+        if (p.isPlaying) p.pause() else p.play()
     }
 
     private fun cycleSubtitle() {
