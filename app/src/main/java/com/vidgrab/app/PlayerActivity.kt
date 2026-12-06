@@ -25,6 +25,7 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.PopupWindow
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -75,9 +76,8 @@ class PlayerActivity : ComponentActivity() {
     private var player: ExoPlayer? = null
     private var playerView: PlayerView? = null
     private var overlay: LinearLayout? = null
-    private var speedButton: TextView? = null
-    private var rotationButton: TextView? = null
-    private var subtitleButton: TextView? = null
+    private var subtitleLabel = "字幕"
+    private var settingsPopup: PopupWindow? = null
     private var subtitleIndex = 0
     private var currentUrl: String = ""
 
@@ -219,10 +219,7 @@ class PlayerActivity : ComponentActivity() {
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
-                // 播放就绪后同步一次按钮文案
-                if (playbackState == Player.STATE_READY) {
-                    speedButton?.text = speedButtonLabel()
-                }
+                // 播放状态变化无需更新顶部按钮（功能已收进设置菜单）
             }
         })
         exoPlayer.prepare()
@@ -261,8 +258,8 @@ class PlayerActivity : ComponentActivity() {
             FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP or Gravity.END
-            ).apply { setMargins(dp(12), dp(28), dp(12), 0) }
+                Gravity.BOTTOM or Gravity.END
+            ).apply { setMargins(dp(12), 0, dp(12), dp(72)) }
         )
         // 倍速面板：半透明遮罩 + 底部面板，点遮罩或按返回键关闭
         val scrim = View(this).apply {
@@ -329,26 +326,70 @@ class PlayerActivity : ComponentActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val rotate = overlayButton(orientationMode.label).also { b ->
-            b.setOnClickListener { cycleOrientation() }
+        val settings = overlayButton("⚙ 设置").also { b ->
+            b.setOnClickListener { showSettingsMenu(b) }
         }
-        rotationButton = rotate
-        val speedBtn = overlayButton(speedButtonLabel()).also { b ->
-            b.setOnClickListener { showSpeedPanel() }
-        }
-        speedButton = speedBtn
-        val subtitle = overlayButton("字幕").also { b ->
-            b.setOnClickListener { cycleSubtitle() }
-        }
-        subtitleButton = subtitle
-        val pip = overlayButton("画中画").also { b ->
-            b.setOnClickListener { enterPip() }
-        }
-        bar.addView(rotate)
-        bar.addView(speedBtn)
-        bar.addView(subtitle)
-        bar.addView(pip)
+        bar.addView(settings)
         return bar
+    }
+
+    /** 右上角设置菜单：旋转 / 倍速 / 字幕 / 画中画 */
+    private fun showSettingsMenu(anchor: View) {
+        if (settingsPopup != null) {
+            dismissSettingsMenu()
+            return
+        }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(0xF2171C22.toInt())
+            }
+        }
+        content.addView(menuItem(orientationMode.label) {
+            cycleOrientation()
+            dismissSettingsMenu()
+        })
+        content.addView(menuItem("倍速  ${speedButtonLabel()}") {
+            dismissSettingsMenu()
+            showSpeedPanel()
+        })
+        content.addView(menuItem(subtitleLabel) {
+            cycleSubtitle()
+            dismissSettingsMenu()
+        })
+        content.addView(menuItem("画中画") {
+            dismissSettingsMenu()
+            enterPip()
+        })
+        val popup = PopupWindow(content, dp(168), ViewGroup.LayoutParams.WRAP_CONTENT, true)
+        popup.isOutsideTouchable = true
+        popup.isFocusable = true
+        settingsPopup = popup
+        // 右下角弹出：菜单向上，右缘对齐按钮右缘
+        content.measure(
+            View.MeasureSpec.makeMeasureSpec(dp(168), View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        )
+        val xOff = anchor.width - dp(168)
+        val yOff = -anchor.height - content.measuredHeight - dp(4)
+        popup.showAsDropDown(anchor, xOff, yOff)
+    }
+
+    private fun dismissSettingsMenu() {
+        settingsPopup?.dismiss()
+        settingsPopup = null
+    }
+
+    private fun menuItem(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
+        text = label
+        setTextColor(Color.WHITE)
+        textSize = 13f
+        setPadding(dp(14), dp(11), dp(14), dp(11))
+        isClickable = true
+        isFocusable = true
+        setOnClickListener { onClick() }
     }
 
     private fun overlayButton(label: String): TextView = TextView(this).apply {
@@ -410,6 +451,12 @@ class PlayerActivity : ComponentActivity() {
             }
             return super.dispatchTouchEvent(ev)
         }
+
+        override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+            super.onLayout(changed, left, top, right, bottom)
+            // 隐藏 Media3 默认控制条自带的设置齿轮，只保留我们右下角的「设置」按钮
+            findViewById<View>(androidx.media3.ui.R.id.exo_settings)?.visibility = View.GONE
+        }
     }
 
     private fun installGestures(view: PlayerView) {
@@ -444,9 +491,13 @@ class PlayerActivity : ComponentActivity() {
     private fun applyTempSpeedFromDrag(currentY: Float) {
         val view = playerView ?: return
         if (view.height <= 0) return
-        // 上滑为正：从基准倍速出发，整屏高度约覆盖 3.5x 的跨度
-        val delta = (tempDownY - currentY) / view.height
-        val target = (tempSpeedBase + delta * 3.5f).coerceIn(0.5f, 4.0f)
+        // 上滑为正：以当前基准倍速所在档位为起点，整屏高度扫完 0.5x~4.0x 全部档位
+        val deltaY = tempDownY - currentY
+        val step = view.height / (manualSpeeds.size - 1).toFloat()
+        val baseIndex = nearestSpeedIndex(tempSpeedBase)
+        val offset = (deltaY / step).roundToInt()
+        val targetIndex = (baseIndex + offset).coerceIn(0, manualSpeeds.size - 1)
+        val target = manualSpeeds[targetIndex]
         player?.playbackParameters = PlaybackParameters(target, 1f)
         centerHint?.text = formatSpeed(target)
         centerHint?.alpha = 1f
@@ -455,6 +506,9 @@ class PlayerActivity : ComponentActivity() {
         speedHintHandler.removeCallbacks(hideSpeedHintRunnable)
         speedHintHandler.postDelayed(hideSpeedHintRunnable, 800)
     }
+
+    private fun nearestSpeedIndex(value: Float): Int =
+        manualSpeeds.indices.minByOrNull { abs(manualSpeeds[it] - value) } ?: 2
 
     private fun restoreBaseSpeed() {
         centerHint?.visibility = View.GONE
@@ -595,7 +649,6 @@ class PlayerActivity : ComponentActivity() {
     private fun applySpeedToPlayerAndUI() {
         // 第二参为音调：1f 表示变速不变调
         player?.playbackParameters = PlaybackParameters(speed, 1f)
-        speedButton?.text = speedButtonLabel()
         updateSpeedChipHighlight()
     }
 
@@ -639,7 +692,6 @@ class PlayerActivity : ComponentActivity() {
             OrientationMode.LANDSCAPE -> OrientationMode.PORTRAIT
             OrientationMode.PORTRAIT -> OrientationMode.AUTO
         }
-        rotationButton?.text = orientationMode.label
         applyOrientation()
         val msg = when (orientationMode) {
             OrientationMode.AUTO ->
@@ -701,7 +753,7 @@ class PlayerActivity : ComponentActivity() {
     private fun updateSubtitleLabel() {
         val p = player ?: return
         val count = p.currentTracks.groups.count { it.type == C.TRACK_TYPE_TEXT }
-        subtitleButton?.text = when {
+        subtitleLabel = when {
             count == 0 -> "字幕"
             subtitleIndex == 0 -> "字幕关"
             else -> "字幕${minOf(subtitleIndex, count)}"
@@ -714,6 +766,7 @@ class PlayerActivity : ComponentActivity() {
             return
         }
         hideSpeedPanel()
+        dismissSettingsMenu()
         // 按视频真实比例给小窗，竖屏短剧不再被塞进 16:9 的横条
         val ratio = if (videoWidth > 0 && videoHeight > 0) {
             videoWidth.toFloat() / videoHeight.toFloat()
@@ -785,6 +838,7 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        dismissSettingsMenu()
         speedHintHandler.removeCallbacks(hideSpeedHintRunnable)
         savePosition()
         player?.release()
