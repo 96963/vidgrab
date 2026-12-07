@@ -16,8 +16,8 @@ android {
         applicationId = "com.vidgrab.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 53
-        versionName = "1.4.46"
+        versionCode = 54
+        versionName = "1.5.0"
         ndk {
             // 默认带 x86_64 方便模拟器；发布单 ABI 包时用 -Pabi=arm64-v8a 覆盖
             val abiOverride = (project.findProperty("abi") as String?)?.trim()
@@ -105,6 +105,7 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer-hls:1.6.1")
     implementation("androidx.media3:media3-exoplayer-dash:1.6.1")
     implementation("androidx.media3:media3-ui:1.6.1")
+    implementation("androidx.media3:media3-effect:1.6.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("io.coil-kt:coil-compose:2.7.0")
 

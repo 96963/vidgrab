@@ -34,6 +34,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.C
+import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
@@ -41,6 +42,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.effect.ScaleAndRotateTransformation
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -52,6 +54,7 @@ import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.PlayerView
 import com.vidgrab.app.core.CookieStore
 import com.vidgrab.app.core.DiagLog
+import com.vidgrab.app.core.PlaybackStore
 import com.vidgrab.app.ui.syncStatusBarOnly
 import java.io.File
 import kotlin.math.abs
@@ -61,7 +64,7 @@ import kotlin.math.roundToInt
  * 边缓冲边播放：直接把检测到的 m3u8 / mpd / mp4 交给 ExoPlayer，
  * 并带上浏览器里的 Cookie / Referer / User-Agent。
  * 支持倍速（右半屏长按 0.5x~4x 调节）、横竖屏切换、字幕轨、亮度手势、
- * 画中画与断点续播。
+ * 画中画与断点续播。1.5.0 起新增手动画面旋转、锁定防误触与剧集连播。
  */
 @UnstableApi
 class PlayerActivity : ComponentActivity() {
@@ -80,6 +83,15 @@ class PlayerActivity : ComponentActivity() {
     private var settingsPopup: PopupWindow? = null
     private var subtitleIndex = 0
     private var currentUrl: String = ""
+
+    // 1.5.0：手动画面旋转（0/90/180/270），兜底旋转元数据错误的视频
+    private var manualRotation = 0
+    // 1.5.0：剧集连播列表与当前集
+    private val playlistUrls = mutableListOf<String>()
+    private val playlistTitles = mutableListOf<String>()
+    private var playlistIndex = 0
+    // 1.5.0：播放页锁定（防误触）
+    private var locked = false
 
     // 倍速：长按画面上下滑临时调速、松手恢复基准；面板可选「自动」或手动档
     private val manualSpeeds =
@@ -130,30 +142,27 @@ class PlayerActivity : ComponentActivity() {
         }
         currentUrl = url
         val title = intent.getStringExtra(EXTRA_TITLE)
+        // 剧集连播：读取可选的分集列表，当前 URL 必须落在这个列表里
+        val listUrls = intent.getStringArrayExtra(EXTRA_PLAYLIST_URLS)
+        val listTitles = intent.getStringArrayExtra(EXTRA_PLAYLIST_TITLES)
+        if (listUrls != null && listUrls.isNotEmpty()) {
+            playlistUrls.addAll(listUrls)
+            playlistTitles.addAll(listTitles ?: listUrls)
+            playlistIndex = intent.getIntExtra(EXTRA_PLAYLIST_INDEX, 0).coerceIn(0, listUrls.size - 1)
+            val idx = listUrls.indexOf(url)
+            if (idx >= 0) playlistIndex = idx
+        } else {
+            playlistUrls.add(url)
+            playlistTitles.add(title ?: url)
+            playlistIndex = 0
+        }
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val dark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
             Configuration.UI_MODE_NIGHT_YES
         syncStatusBarOnly(this, dark)
 
-        val headers = readHeaders()
-        val httpFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent(headers["User-Agent"] ?: DEFAULT_UA)
-            .setDefaultRequestProperties(headers)
-            .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(15_000)
-            .setReadTimeoutMs(30_000)
-
-        val dataSourceFactory = DefaultDataSource.Factory(this, httpFactory)
-        val mediaItem = MediaItem.fromUri(url)
-        val mediaSource = when {
-            url.substringBefore('?').lowercase().endsWith(".m3u8") ->
-                HlsMediaSource.Factory(dataSourceFactory).createMediaSource(mediaItem)
-            url.substringBefore('?').lowercase().endsWith(".mpd") ->
-                DashMediaSource.Factory(dataSourceFactory).createMediaSource(mediaItem)
-            else ->
-                ProgressiveMediaSource.Factory(dataSourceFactory).createMediaSource(mediaItem)
-        }
+        val mediaSource = mediaSourceFor(url)
 
         // 硬解不兼容（部分 vivo 机型对 B 站 VFR/High profile 会有掉帧）时自动回退软解
         val renderersFactory = androidx.media3.exoplayer.DefaultRenderersFactory(this)
@@ -219,12 +228,14 @@ class PlayerActivity : ComponentActivity() {
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
-                // 播放状态变化无需更新顶部按钮（功能已收进设置菜单）
+                if (playbackState == Player.STATE_ENDED) {
+                    onPlaybackEnded()
+                }
             }
         })
         exoPlayer.prepare()
 
-        val resumeMs = prefs().getLong(positionKey(url), 0L)
+        val resumeMs = PlaybackStore.position(this, url)
         if (resumeMs > 5_000) {
             exoPlayer.seekTo(resumeMs)
             Toast.makeText(this, "已从上次位置继续", Toast.LENGTH_SHORT).show()
@@ -259,8 +270,9 @@ class PlayerActivity : ComponentActivity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM or Gravity.END
-            ).apply { setMargins(dp(12), 0, dp(12), dp(72)) }
+            )
         )
+        updateOverlayMargins()
         // 倍速面板：半透明遮罩 + 底部面板，点遮罩或按返回键关闭
         val scrim = View(this).apply {
             setBackgroundColor(0x66000000)
@@ -333,7 +345,7 @@ class PlayerActivity : ComponentActivity() {
         return bar
     }
 
-    /** 右上角设置菜单：旋转 / 倍速 / 字幕 / 画中画 */
+    /** 右下角设置菜单：屏幕方向 / 画面旋转 / 倍速 / 字幕 / 锁定 / 画中画 */
     private fun showSettingsMenu(anchor: View) {
         if (settingsPopup != null) {
             dismissSettingsMenu()
@@ -347,8 +359,12 @@ class PlayerActivity : ComponentActivity() {
                 setColor(0xF2171C22.toInt())
             }
         }
-        content.addView(menuItem(orientationMode.label) {
+        content.addView(menuItem("屏幕方向：${orientationLabel()}") {
             cycleOrientation()
+            dismissSettingsMenu()
+        })
+        content.addView(menuItem("画面旋转 ${manualRotation}°") {
+            cycleRotation()
             dismissSettingsMenu()
         })
         content.addView(menuItem("倍速  ${speedButtonLabel()}") {
@@ -359,20 +375,24 @@ class PlayerActivity : ComponentActivity() {
             cycleSubtitle()
             dismissSettingsMenu()
         })
+        content.addView(menuItem(if (locked) "🔓 解锁" else "🔒 锁定") {
+            toggleLock()
+            dismissSettingsMenu()
+        })
         content.addView(menuItem("画中画") {
             dismissSettingsMenu()
             enterPip()
         })
-        val popup = PopupWindow(content, dp(168), ViewGroup.LayoutParams.WRAP_CONTENT, true)
+        val popup = PopupWindow(content, dp(200), ViewGroup.LayoutParams.WRAP_CONTENT, true)
         popup.isOutsideTouchable = true
         popup.isFocusable = true
         settingsPopup = popup
         // 右下角弹出：菜单向上，右缘对齐按钮右缘
         content.measure(
-            View.MeasureSpec.makeMeasureSpec(dp(168), View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(dp(200), View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
         )
-        val xOff = anchor.width - dp(168)
+        val xOff = anchor.width - dp(200)
         val yOff = -anchor.height - content.measuredHeight - dp(4)
         popup.showAsDropDown(anchor, xOff, yOff)
     }
@@ -410,6 +430,8 @@ class PlayerActivity : ComponentActivity() {
      */
     private inner class GesturePlayerView(context: Context) : PlayerView(context) {
         override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+            // 锁定后屏蔽所有手势（设置按钮在 PlayerView 之外，仍可解锁）
+            if (locked) return true
             val inVideoArea = ev.y < height * 0.78f
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
@@ -481,6 +503,22 @@ class PlayerActivity : ComponentActivity() {
 
             override fun onDoubleTap(e: MotionEvent): Boolean {
                 togglePlayPause()
+                return true
+            }
+
+            override fun onFling(
+                e1: MotionEvent?,
+                e2: MotionEvent,
+                velocityX: Float,
+                velocityY: Float
+            ): Boolean {
+                if (e1 == null || view.width <= 0) return false
+                val dx = e2.x - e1.x
+                val dy = e2.y - e1.y
+                // 只认横向快滑，避免和亮度/倍速的纵向手势冲突
+                if (abs(dx) < abs(dy) || abs(dx) < view.width * 0.15f) return false
+                if (abs(velocityX) < 600f) return false
+                playAdjacent(if (dx < 0) 1 else -1)
                 return true
             }
         })
@@ -717,6 +755,107 @@ class PlayerActivity : ComponentActivity() {
         if (requestedOrientation != target) requestedOrientation = target
     }
 
+    private fun orientationLabel(): String = orientationMode.label.removePrefix("⟳ ")
+
+    // ---------------- 手动画面旋转 ----------------
+
+    private fun cycleRotation() {
+        manualRotation = (manualRotation + 90) % 360
+        applyVideoRotation()
+        Toast.makeText(this, "画面旋转 ${manualRotation}°", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun applyVideoRotation() {
+        val effects: List<Effect> = if (manualRotation == 0) {
+            emptyList()
+        } else {
+            listOf(
+                ScaleAndRotateTransformation.Builder()
+                    .setRotationDegrees(manualRotation.toFloat())
+                    .build()
+            )
+        }
+        player?.setVideoEffects(effects)
+    }
+
+    // ---------------- 播放页锁定 ----------------
+
+    private fun toggleLock() {
+        locked = !locked
+        Toast.makeText(this, if (locked) "已锁定，手势已禁用" else "已解锁", Toast.LENGTH_SHORT).show()
+    }
+
+    // ---------------- 剧集连播 ----------------
+
+    private fun onPlaybackEnded() {
+        if (playlistIndex < playlistUrls.size - 1) {
+            playEpisode(playlistIndex + 1)
+        } else if (playlistUrls.size > 1) {
+            Toast.makeText(this, "已播完最后一集", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun playAdjacent(delta: Int) {
+        if (playlistUrls.size <= 1) return
+        playEpisode(playlistIndex + delta)
+    }
+
+    private fun playEpisode(index: Int) {
+        if (index !in playlistUrls.indices) return
+        savePosition()
+        dismissSettingsMenu()
+        hideSpeedPanel()
+        playlistIndex = index
+        currentUrl = playlistUrls[index]
+        val p = player ?: return
+        p.setMediaSource(mediaSourceFor(currentUrl))
+        p.prepare()
+        p.playWhenReady = true
+        applyVideoRotation()
+        val label = playlistTitles.getOrNull(index)
+        if (!label.isNullOrBlank()) {
+            Toast.makeText(this, "第${index + 1}集：$label", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /** 按 URL 构建媒体源，Cookie / Referer / UA 与首次播放一致。 */
+    private fun mediaSourceFor(url: String): androidx.media3.exoplayer.source.MediaSource {
+        val headers = CookieStore.headersFor(url)
+        val httpFactory = DefaultHttpDataSource.Factory()
+            .setUserAgent(headers["User-Agent"] ?: DEFAULT_UA)
+            .setDefaultRequestProperties(headers)
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(15_000)
+            .setReadTimeoutMs(30_000)
+        val dataSourceFactory = DefaultDataSource.Factory(this, httpFactory)
+        val mediaItem = MediaItem.fromUri(url)
+        return when {
+            url.substringBefore('?').lowercase().endsWith(".m3u8") ->
+                HlsMediaSource.Factory(dataSourceFactory).createMediaSource(mediaItem)
+            url.substringBefore('?').lowercase().endsWith(".mpd") ->
+                DashMediaSource.Factory(dataSourceFactory).createMediaSource(mediaItem)
+            else ->
+                ProgressiveMediaSource.Factory(dataSourceFactory).createMediaSource(mediaItem)
+        }
+    }
+
+    // ---------------- 右下角设置按钮边距（横竖屏） ----------------
+
+    private fun updateOverlayMargins() {
+        val bar = overlay ?: return
+        val lp = bar.layoutParams as? FrameLayout.LayoutParams ?: return
+        val isLandscape =
+            resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val bottom = if (isLandscape) dp(16) else dp(72)
+        lp.setMargins(dp(12), 0, dp(12), bottom)
+        bar.layoutParams = lp
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        updateOverlayMargins()
+    }
+
     private fun adjustBrightness(delta: Float) {
         val attrs = window.attributes
         val current = if (attrs.screenBrightness < 0f) 0.5f else attrs.screenBrightness
@@ -800,24 +939,15 @@ class PlayerActivity : ComponentActivity() {
         if (isInPictureInPictureMode) hideSpeedPanel()
     }
 
-    private fun prefs() = getSharedPreferences("player_positions", MODE_PRIVATE)
-
-    private fun positionKey(url: String) = "pos_${url.hashCode()}"
-
     private fun savePosition() {
         val p = player ?: return
         val pos = p.currentPosition
-        if (pos > 5_000 && pos < p.duration - 3_000) {
-            prefs().edit().putLong(positionKey(currentUrl), pos).apply()
+        val dur = p.duration
+        if (pos > 5_000 && dur > 0 && pos < dur - 3_000) {
+            PlaybackStore.save(this, currentUrl, pos, dur)
         } else if (pos > 0) {
-            prefs().edit().remove(positionKey(currentUrl)).apply()
+            PlaybackStore.save(this, currentUrl, 0L, 0L)
         }
-    }
-
-    private fun readHeaders(): Map<String, String> {
-        val keys = intent.getStringArrayExtra(EXTRA_HEADER_KEYS) ?: return emptyMap()
-        val values = intent.getStringArrayExtra(EXTRA_HEADER_VALUES) ?: return emptyMap()
-        return keys.zip(values).toMap()
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).roundToInt()
@@ -848,22 +978,37 @@ class PlayerActivity : ComponentActivity() {
     companion object {
         private const val EXTRA_URL = "url"
         private const val EXTRA_TITLE = "title"
-        private const val EXTRA_HEADER_KEYS = "header_keys"
-        private const val EXTRA_HEADER_VALUES = "header_values"
+        private const val EXTRA_PLAYLIST_URLS = "playlist_urls"
+        private const val EXTRA_PLAYLIST_TITLES = "playlist_titles"
+        private const val EXTRA_PLAYLIST_INDEX = "playlist_index"
 
         private const val DEFAULT_UA =
             "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) " +
                 "Chrome/120.0.0.0 Mobile Safari/537.36"
 
         fun start(context: Context, url: String, title: String? = null) {
+            start(context, listOf(url), listOf(title ?: url), 0)
+        }
+
+        /** 带剧集列表启动：连播 / 左右滑切集都基于这个列表。 */
+        fun start(
+            context: Context,
+            urls: List<String>,
+            titles: List<String>,
+            index: Int
+        ) {
+            if (urls.isEmpty()) return
             // 支持 content://、http(s) 与本地绝对路径
-            val safeUrl = if (url.startsWith("/")) Uri.fromFile(File(url)).toString() else url
-            val headers = CookieStore.headersFor(safeUrl)
+            val safeUrls = urls.map {
+                if (it.startsWith("/")) Uri.fromFile(File(it)).toString() else it
+            }
+            val safeIndex = index.coerceIn(0, safeUrls.size - 1)
             val intent = Intent(context, PlayerActivity::class.java)
-                .putExtra(EXTRA_URL, safeUrl)
-                .putExtra(EXTRA_TITLE, title)
-                .putExtra(EXTRA_HEADER_KEYS, headers.keys.toTypedArray())
-                .putExtra(EXTRA_HEADER_VALUES, headers.values.toTypedArray())
+                .putExtra(EXTRA_URL, safeUrls[safeIndex])
+                .putExtra(EXTRA_TITLE, titles.getOrNull(safeIndex))
+                .putExtra(EXTRA_PLAYLIST_URLS, safeUrls.toTypedArray())
+                .putExtra(EXTRA_PLAYLIST_TITLES, titles.toTypedArray())
+                .putExtra(EXTRA_PLAYLIST_INDEX, safeIndex)
             context.startActivity(intent)
         }
     }

@@ -54,6 +54,7 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vidgrab.app.core.DownloadManager
 import com.vidgrab.app.core.DownloadTask
+import com.vidgrab.app.core.PlaybackStore
 import com.vidgrab.app.core.PublicStorage
 import com.vidgrab.app.core.YtDlpUpdater
 import com.vidgrab.app.PlayerActivity
@@ -188,7 +189,7 @@ fun TasksScreen() {
                     onRetry = { DownloadManager.retry(task.id) },
                     onRename = { renameTarget = task },
                     onOpen = {
-                        task.filePath?.let { openFile(context, it, task.title) }
+                        openTaskInSeries(context, tasks, task)
                     }
                 )
             }
@@ -461,6 +462,26 @@ private fun TaskCard(
                         }
                     }
                     if (task.state == TaskState.DONE) {
+                        val resumePos = task.filePath?.let { PlaybackStore.position(context, it) } ?: 0L
+                        val resumeDur = task.filePath?.let { PlaybackStore.duration(context, it) } ?: 0L
+                        val canResume = resumePos > 5_000 && resumeDur > 0 && resumePos < resumeDur - 3_000
+                        if (canResume) {
+                            Spacer(Modifier.height(6.dp))
+                            LinearProgressIndicator(
+                                progress = { (resumePos.toFloat() / resumeDur.toFloat()).coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    "已看 ${(resumePos * 100 / resumeDur).toInt()}%",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.tertiary,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(onClick = onOpen) { Text("继续看") }
+                            }
+                        }
                         // 内容 Uri 查询较重，只在引用/标题变化时重新查询
                         remember(task.filePath, task.title) { fileLine(context, task) }?.let {
                             Text(
@@ -594,6 +615,43 @@ private fun openFile(context: android.content.Context, path: String, title: Stri
     // 统一用应用内播放器：系统播放器（vivo 视频）对 B 站转封装文件常出现卡顿/无声
     runCatching { com.vidgrab.app.PlayerActivity.start(context, path, title) }.onFailure {
         openWithSystem(context, path)
+    }
+}
+
+/** 标题里的「剧名 第N集」模式，用于把已下载的分集串成连播列表。 */
+private val seriesEpisodeRegex = Regex("""^(.*?)\s*第\s*(\d{1,4})\s*[集话期回部]\s*$""")
+
+/** 找出与 target 同属一部剧、且已下载完成的其它分集，按集数升序返回；不足 2 集返回 null。 */
+private fun seriesGroupFor(tasks: List<DownloadTask>, target: DownloadTask): List<DownloadTask>? {
+    val name = seriesEpisodeRegex.find(target.title)?.groupValues?.get(1)?.trim() ?: return null
+    if (name.isBlank()) return null
+    val group = tasks.filter { t ->
+        t.state == TaskState.DONE && !t.filePath.isNullOrBlank() &&
+            seriesEpisodeRegex.find(t.title)?.groupValues?.get(1)?.trim() == name
+    }.sortedBy { t ->
+        seriesEpisodeRegex.find(t.title)?.groupValues?.get(2)?.toIntOrNull() ?: Int.MAX_VALUE
+    }
+    return group.takeIf { it.size >= 2 }
+}
+
+/** 打开任务：能识别成剧集就整部连播，否则单集打开。 */
+private fun openTaskInSeries(
+    context: android.content.Context,
+    tasks: List<DownloadTask>,
+    task: DownloadTask
+) {
+    val group = seriesGroupFor(tasks, task)
+    if (group != null) {
+        val urls = group.map { it.filePath!! }
+        val titles = group.map { it.title }
+        val index = group.indexOfFirst { it.id == task.id }.coerceAtLeast(0)
+        runCatching {
+            com.vidgrab.app.PlayerActivity.start(context, urls, titles, index)
+        }.onFailure {
+            task.filePath?.let { openFile(context, it, task.title) }
+        }
+    } else {
+        task.filePath?.let { openFile(context, it, task.title) }
     }
 }
 

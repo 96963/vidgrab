@@ -1,6 +1,7 @@
 package com.vidgrab.app
 
 import android.Manifest
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -16,11 +17,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Language
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -29,6 +32,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
 import androidx.activity.viewModels
@@ -48,6 +52,9 @@ class MainActivity : ComponentActivity() {
     private val pendingDirect = mutableStateOf(false)
     private val selectedTab = mutableIntStateOf(0)
     private val browserViewModel: BrowserViewModel by viewModels()
+    // 剪贴板识别：回到前台时发现新链接就弹窗确认
+    private val clipboardOffer = mutableStateOf<String?>(null)
+    private var lastOfferedClipboard: String? = null
 
     private val notificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
@@ -167,6 +174,32 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
+
+                clipboardOffer.value?.let { url ->
+                    AlertDialog(
+                        onDismissRequest = { clipboardOffer.value = null },
+                        title = { Text("检测到剪贴板链接") },
+                        text = {
+                            Text(
+                                url,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                clipboardOffer.value = null
+                                pendingUrl.value = url
+                                pendingTitle.value = null
+                                pendingDirect.value = false
+                                selectedTab.intValue = 0
+                            }) { Text("解析下载") }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { clipboardOffer.value = null }) { Text("忽略") }
+                        }
+                    )
+                }
             }
         }
         // 记录首帧绘制耗时（诊断启动空白用）
@@ -176,6 +209,22 @@ class MainActivity : ComponentActivity() {
                 "first frame ${android.os.SystemClock.uptimeMillis() - tCreate}ms"
             )
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        checkClipboard()
+    }
+
+    private fun checkClipboard() {
+        val manager = getSystemService(ClipboardManager::class.java) ?: return
+        val text = runCatching {
+            manager.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()
+        }.getOrNull()?.trim() ?: return
+        val url = URL_REGEX.find(text)?.value ?: return
+        if (url == lastOfferedClipboard) return
+        lastOfferedClipboard = url
+        clipboardOffer.value = url
     }
 
     override fun onNewIntent(intent: Intent) {
