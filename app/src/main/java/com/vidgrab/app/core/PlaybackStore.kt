@@ -2,6 +2,7 @@ package com.vidgrab.app.core
 
 import android.content.Context
 import android.net.Uri
+import kotlinx.coroutines.flow.MutableStateFlow
 import java.io.File
 
 /**
@@ -13,6 +14,9 @@ import java.io.File
 object PlaybackStore {
 
     private const val PREFS = "player_positions"
+
+    /** 位置/时长变化时 +1，任务页据此刷新「继续看」进度条。 */
+    val revision = MutableStateFlow(0)
 
     fun keyFor(url: String): String {
         val safe = if (url.startsWith("/")) Uri.fromFile(File(url)).toString() else url
@@ -31,6 +35,7 @@ object PlaybackStore {
         if (positionMs > 0) editor.putLong(key, positionMs) else editor.remove(key)
         if (durationMs > 0) editor.putLong(key + "_dur", durationMs) else editor.remove(key + "_dur")
         editor.apply()
+        revision.value = revision.value + 1
     }
 
     private fun prefs(context: Context) =

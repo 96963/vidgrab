@@ -220,11 +220,19 @@ class MainActivity : ComponentActivity() {
         val manager = getSystemService(ClipboardManager::class.java) ?: return
         val text = runCatching {
             manager.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()
-        }.getOrNull()?.trim() ?: return
-        val url = URL_REGEX.find(text)?.value ?: return
-        if (url == lastOfferedClipboard) return
+        }.getOrNull()?.trim()
+        com.vidgrab.app.core.DiagLog.w(
+            "Clipboard",
+            "resume text=" + (text?.let { "${it.length}:${it.take(40)}" } ?: "null")
+        )
+        val url = text?.let { URL_REGEX.find(it)?.value } ?: return
+        if (url == lastOfferedClipboard) {
+            com.vidgrab.app.core.DiagLog.w("Clipboard", "skip same url")
+            return
+        }
         lastOfferedClipboard = url
         clipboardOffer.value = url
+        com.vidgrab.app.core.DiagLog.w("Clipboard", "offer url=${url.take(80)}")
     }
 
     override fun onNewIntent(intent: Intent) {

@@ -34,7 +34,6 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.C
-import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
@@ -42,7 +41,6 @@ import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.effect.ScaleAndRotateTransformation
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -64,7 +62,7 @@ import kotlin.math.roundToInt
  * 边缓冲边播放：直接把检测到的 m3u8 / mpd / mp4 交给 ExoPlayer，
  * 并带上浏览器里的 Cookie / Referer / User-Agent。
  * 支持倍速（右半屏长按 0.5x~4x 调节）、横竖屏切换、字幕轨、亮度手势、
- * 画中画与断点续播。1.5.0 起新增手动画面旋转、锁定防误触与剧集连播。
+ * 画中画与断点续播。1.5.0 起新增锁定防误触与剧集连播。
  */
 @UnstableApi
 class PlayerActivity : ComponentActivity() {
@@ -84,8 +82,6 @@ class PlayerActivity : ComponentActivity() {
     private var subtitleIndex = 0
     private var currentUrl: String = ""
 
-    // 1.5.0：手动画面旋转（0/90/180/270），兜底旋转元数据错误的视频
-    private var manualRotation = 0
     // 1.5.0：剧集连播列表与当前集
     private val playlistUrls = mutableListOf<String>()
     private val playlistTitles = mutableListOf<String>()
@@ -345,7 +341,7 @@ class PlayerActivity : ComponentActivity() {
         return bar
     }
 
-    /** 右下角设置菜单：屏幕方向 / 画面旋转 / 倍速 / 字幕 / 锁定 / 画中画 */
+    /** 右下角设置菜单：屏幕方向 / 倍速 / 字幕 / 锁定 / 画中画 */
     private fun showSettingsMenu(anchor: View) {
         if (settingsPopup != null) {
             dismissSettingsMenu()
@@ -361,10 +357,6 @@ class PlayerActivity : ComponentActivity() {
         }
         content.addView(menuItem("屏幕方向：${orientationLabel()}") {
             cycleOrientation()
-            dismissSettingsMenu()
-        })
-        content.addView(menuItem("画面旋转 ${manualRotation}°") {
-            cycleRotation()
             dismissSettingsMenu()
         })
         content.addView(menuItem("倍速  ${speedButtonLabel()}") {
@@ -757,27 +749,6 @@ class PlayerActivity : ComponentActivity() {
 
     private fun orientationLabel(): String = orientationMode.label.removePrefix("⟳ ")
 
-    // ---------------- 手动画面旋转 ----------------
-
-    private fun cycleRotation() {
-        manualRotation = (manualRotation + 90) % 360
-        applyVideoRotation()
-        Toast.makeText(this, "画面旋转 ${manualRotation}°", Toast.LENGTH_SHORT).show()
-    }
-
-    private fun applyVideoRotation() {
-        val effects: List<Effect> = if (manualRotation == 0) {
-            emptyList()
-        } else {
-            listOf(
-                ScaleAndRotateTransformation.Builder()
-                    .setRotationDegrees(manualRotation.toFloat())
-                    .build()
-            )
-        }
-        player?.setVideoEffects(effects)
-    }
-
     // ---------------- 播放页锁定 ----------------
 
     private fun toggleLock() {
@@ -811,7 +782,6 @@ class PlayerActivity : ComponentActivity() {
         p.setMediaSource(mediaSourceFor(currentUrl))
         p.prepare()
         p.playWhenReady = true
-        applyVideoRotation()
         val label = playlistTitles.getOrNull(index)
         if (!label.isNullOrBlank()) {
             Toast.makeText(this, "第${index + 1}集：$label", Toast.LENGTH_SHORT).show()

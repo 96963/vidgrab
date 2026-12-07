@@ -367,6 +367,10 @@ private fun TaskCard(
     val scope = rememberCoroutineScope()
     var updatingYtdlp by remember { mutableStateOf(false) }
     var errorExpanded by remember(task.id, task.error) { mutableStateOf(false) }
+    // 断点位置变化时刷新本卡片的「继续看」进度
+    val playbackRev by PlaybackStore.revision.collectAsStateWithLifecycle()
+    val resumePos = task.filePath?.let { PlaybackStore.position(context, it) } ?: 0L
+    val resumeDur = task.filePath?.let { PlaybackStore.duration(context, it) } ?: 0L
     Card(
         modifier = Modifier
             .fillMaxWidth()
@@ -462,9 +466,8 @@ private fun TaskCard(
                         }
                     }
                     if (task.state == TaskState.DONE) {
-                        val resumePos = task.filePath?.let { PlaybackStore.position(context, it) } ?: 0L
-                        val resumeDur = task.filePath?.let { PlaybackStore.duration(context, it) } ?: 0L
-                        val canResume = resumePos > 5_000 && resumeDur > 0 && resumePos < resumeDur - 3_000
+                        // playbackRev 参与判断以建立重组依赖，值恒为 true
+                        val canResume = playbackRev >= 0 && resumePos > 5_000 && resumeDur > 0 && resumePos < resumeDur - 3_000
                         if (canResume) {
                             Spacer(Modifier.height(6.dp))
                             LinearProgressIndicator(
